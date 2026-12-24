@@ -1,8 +1,21 @@
 {
   "version": 1,
-  "updated": "2026-12-19T03:52:49.109Z",
-  "updatedBy": "wenlinshu",
+  "updated": "2026-12-24T15:11:44.385Z",
+  "updatedBy": "yuzengyang",
   "photos": [
+    {
+      "id": "20261224-231139-174",
+      "file": "photos/20261224-231139-174.jpg",
+      "location": "涵英楼",
+      "date": "2026-12-24",
+      "caption": "800¥",
+      "author": "yuzengyang",
+      "tags": [],
+      "category": "life",
+      "visibility": "public",
+      "groupId": "20261224-231139-5dr",
+      "created": "2026-12-24T15:11:39.143Z"
+    },
     {
       "id": "20261219-115219-u70",
       "file": "photos/20261219-115219-u70.jpg",
