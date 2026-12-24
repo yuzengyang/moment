@@ -773,6 +773,55 @@
 
   /* ---------- 设置 ---------- */
 
+/* 带 Token 的 fetch，统一超时 */
+function ghAuthFetch(url, t, opts) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(function () { ctrl.abort(); }, 12000);
+  const headers = Object.assign({
+    Authorization: 'Bearer ' + t,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28'
+  }, (opts && opts.headers) || {});
+  return fetch(url, Object.assign({}, opts || {}, { headers: headers, signal: ctrl.signal }))
+    .then(function (r) { clearTimeout(timer); return r; })
+    .catch(function (e) { clearTimeout(timer); throw e; });
+}
+
+/* 真写一次：建临时分支 → 写探针文件 → 删分支。不碰 main，也不碰任何真实数据。
+   只查 /user 不够——Token 能登录不代表有 moment 的 Contents 写权限（曾因此“验证通过”却上传 403）。 */
+async function probeWrite(t) {
+  const base = 'https://api.github.com/repos/' + SITE.repoOwner + '/' + SITE.repoName;
+  const head = await ghAuthFetch(base + '/git/ref/heads/main', t);
+  if (!head.ok) return { ok: false, reason: '读不到 main 分支（' + head.status + '）' };
+  const sha = (await head.json()).object.sha;
+  const branch = 'om-token-check-' + Date.now();
+  const create = await ghAuthFetch(base + '/git/refs', t, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ref: 'refs/heads/' + branch, sha: sha })
+  });
+  if (!create.ok) {
+    return { ok: false, reason: create.status === 403
+      ? '这个 Token 没有 moment 仓库的写权限 —— 去 GitHub 编辑该 Token，把 Contents 设为 Read and write'
+      : '建临时分支失败（' + create.status + '）' };
+  }
+  let putStatus = 0;
+  try {
+    const put = await ghAuthFetch(base + '/contents/.om-token-check.txt', t, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'token write check', content: btoa('ok'), branch: branch })
+    });
+    putStatus = put.status;
+    if (put.ok) return { ok: true };
+  } finally {
+    try { await ghAuthFetch(base + '/git/refs/heads/' + branch, t, { method: 'DELETE' }); } catch (e) {}
+  }
+  return { ok: false, reason: putStatus === 403
+    ? '这个 Token 没有 moment 仓库的写权限 —— 去 GitHub 编辑该 Token，把 Contents 设为 Read and write'
+    : '写入测试失败（' + putStatus + '）' };
+}
+
   function setupSettings() {
     if (els.modeFix) {
       els.modeFix.addEventListener('click', function () {
@@ -810,49 +859,53 @@
     els.tokenSave.addEventListener('click', async function () {
       const t = els.tokenInput.value.trim();
       if (!t) { toast('Token 不能为空', 'err'); return; }
-      setToken(t);
       els.tokenSave.disabled = true;
       els.tokenSave.textContent = '验证中…';
-      const login = await verifyToken(t);
-      if (login) {
-        toast('Token 有效：' + login, 'ok');
-        setMode('github');
-        refreshModeBar();
-        refreshManageList();
-      }
+      const v = await verifyToken(t);
       els.tokenSave.disabled = false;
       els.tokenSave.textContent = '保存并验证';
+      if (!v.ok) {
+        toast('没保存：' + v.reason, 'err');
+        return;
+      }
+      setToken(t);
+      toast('Token 有效且能写入 moment ✓（' + v.login + '）', 'ok');
+      setMode('github');
+      refreshModeBar();
+      refreshManageList();
     });
 
-    /* 验证 token：10 秒超时，失败自动重试一次，并给出具体原因 */
+    /* 验证 Token：① 身份 ② 看得到 moment 仓库 ③ 真的能写 */
     async function verifyToken(t) {
+      let meRes = null;
       for (let attempt = 1; attempt <= 2; attempt++) {
-        const ctrl = new AbortController();
-        const timer = setTimeout(function () { ctrl.abort(); }, 10000);
         try {
-          const res = await fetch('https://api.github.com/user', {
-            headers: { Authorization: 'Bearer ' + t },
-            signal: ctrl.signal
-          });
-          clearTimeout(timer);
-          if (res.ok) {
-            const me = await res.json();
-            return me.login || 'OK';
-          }
-          toast('Token 无效（' + res.status + '），请检查权限设置', 'err');
-          lsDel(TOKEN_KEY);
-          refreshModeBar();
-          return null;
+          meRes = await ghAuthFetch('https://api.github.com/user', t);
+          break;
         } catch (e) {
-          clearTimeout(timer);
-          if (attempt === 1) { continue; }
-          const reason = e.name === 'AbortError' ? '连接超时' : (e.message || '网络异常');
-          toast('无法连接 GitHub：' + reason + '。请确认浏览器能打开 api.github.com，并检查代理/拦截插件', 'err');
-          refreshModeBar();
-          return null;
+          if (attempt === 2) {
+            const reason = e.name === 'AbortError' ? '连接超时' : (e.message || '网络异常');
+            return { ok: false, reason: '无法连接 GitHub：' + reason + '。请确认浏览器能打开 api.github.com，并检查代理/拦截插件' };
+          }
         }
       }
-      return null;
+      if (meRes.status === 401) return { ok: false, reason: 'Token 无效（401），已过期或被撤销' };
+      if (!meRes.ok) return { ok: false, reason: 'GitHub 返回 ' + meRes.status };
+      const me = await meRes.json().catch(function () { return {}; });
+
+      const base = 'https://api.github.com/repos/' + SITE.repoOwner + '/' + SITE.repoName;
+      let repoRes;
+      try { repoRes = await ghAuthFetch(base, t); } catch (e) { return { ok: false, reason: '连不上 GitHub，请重试' }; }
+      if (repoRes.status === 404) return { ok: false, reason: '这个 Token 看不到 ' + SITE.repoOwner + '/' + SITE.repoName + '（检查 Repository access）' };
+      if (!repoRes.ok) return { ok: false, reason: '读取仓库失败（' + repoRes.status + '）' };
+
+      try {
+        const probe = await probeWrite(t);
+        if (!probe.ok) return probe;
+      } catch (e) {
+        return { ok: false, reason: '写入测试失败：' + (e.message || '网络异常') };
+      }
+      return { ok: true, login: me.login || 'OK' };
     }
 
     els.tokenClear.addEventListener('click', function () {
@@ -865,7 +918,7 @@
     });
   }
 
-  /* 打开管理页时顺手查一次已保存的 Token 是否还有效（过期/撤销会返回 401） */
+  /* 打开管理页时自检已保存的 Token：401 = 失效；能登录但不能写 = 明确提示（只读 Token 上传必失败） */
   async function checkTokenHealth() {
     const t = lsGet(TOKEN_KEY);
     if (!t) return;
@@ -882,6 +935,20 @@
           els.modeFix.style.display = '';
         }
         toast('已保存的 Token 失效了（401），请重新生成', 'err');
+        return;
+      }
+      if (!res.ok) return;
+
+      const probe = await probeWrite(t).catch(function (e) { return { ok: false, reason: e.message || '网络异常' }; });
+      if (!probe.ok) {
+        els.modeTag.textContent = 'Token 不能写';
+        els.modeTag.className = 'tag pending';
+        els.modeText.textContent = '⚠️ Token 能登录，但写入被拒绝，上传会失败。' + probe.reason + '。改好后回这里点「保存并验证」。';
+        if (els.modeFix) {
+          els.modeFix.textContent = '重新验证';
+          els.modeFix.style.display = '';
+        }
+        toast('Token 能登录但没有写权限，上传会失败：把 Contents 设为 Read and write', 'err');
       }
     } catch (e) {
       /* 网络异常不打扰，真实操作时还会再报一次 */

@@ -145,7 +145,14 @@ async function ghPutFile(path, content, message, alreadyBase64) {
   clearTimeout(timer);
   if (!res.ok) {
     const detail = await res.json().catch(function () { return null; });
-    throw new Error('GitHub 写入失败 (' + res.status + ')' + (detail && detail.message ? '：' + detail.message : ''));
+    const m = (detail && detail.message) || '';
+    if (res.status === 403 && /rate limit/i.test(m)) {
+      throw new Error('GitHub 限流了，请等几分钟再试');
+    }
+    if (res.status === 403 && /not accessible/i.test(m)) {
+      throw new Error('GitHub 拒绝写入（403）：这个 Token 没有 moment 仓库的写权限。请到 GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → 编辑该 Token，把 Contents 设为 Read and write，回管理页点「保存并验证」');
+    }
+    throw new Error('GitHub 写入失败 (' + res.status + ')' + (m ? '：' + m : ''));
   }
   return res.json();
 }
